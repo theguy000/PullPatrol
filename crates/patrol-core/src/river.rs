@@ -14,6 +14,7 @@ pub struct Started {
     pub request_id: String,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
     Done {
         thread_id: String,
@@ -352,17 +353,13 @@ fn cli_error(code: i32, out: &str, err: &str) -> String {
             .as_str()
             .or_else(|| v["error"]["message"].as_str())
             .or_else(|| v["message"].as_str())
+            .or_else(|| v["reply"].as_str())
             .filter(|s| !s.trim().is_empty());
         if let Some(m) = msg {
             return format!("River Pilot error ({code}): {}", clip(m.trim(), 600));
         }
     }
-    let combined = format!(
-        "{}
-{}",
-        err.trim(),
-        out.trim()
-    );
+    let combined = format!("{}\n{}", err.trim(), out.trim());
     let text = combined.trim();
     if text.is_empty() {
         format!("River Pilot exited with code {code}.")
@@ -401,12 +398,11 @@ if (sub === 'new') {
   console.log(JSON.stringify({ requestId: args.includes('--steer') ? 'req_steer' : 'req_2' }));
 } else if (sub === 'wait') {
   const req = args[4];
-  if (req === 'req_ok') console.log(JSON.stringify({ threadId: 'thr_123456789', reply: 'Title: Fix clock
-
-Done.' }));
+  if (req === 'req_ok') console.log(JSON.stringify({ threadId: 'thr_123456789', reply: 'Title: Fix clock\n\nDone.' }));
   else if (req === 'req_need') { console.log(JSON.stringify({ question: { threadId: 'thr_sub99999', prompt: 'Pick option A or B?' } })); process.exit(2); }
   else if (req === 'req_timeout') process.exit(3);
   else if (req === 'req_offline') { console.log(JSON.stringify({ error: 'daemon offline' })); process.exit(69); }
+  else if (req === 'req_fail') { console.log(JSON.stringify({ outcome: 'failed', reply: 'model unavailable' })); process.exit(1); }
   else if (req === 'req_hang') setTimeout(() => process.exit(0), 10000);
   else { console.error('boom'); process.exit(70); }
 } else if (sub === 'stop') {
@@ -420,12 +416,7 @@ Done.' }));
         #[cfg(windows)]
         let bin = {
             let p = dir.path().join("fake-rp.cmd");
-            std::fs::write(
-                &p,
-                format!("@node "{}" %*
-", script.display()),
-            )
-            .unwrap();
+            std::fs::write(&p, format!("@node \"{}\" %*\r\n", script.display())).unwrap();
             p
         };
         #[cfg(not(windows))]
@@ -434,9 +425,7 @@ Done.' }));
             let p = dir.path().join("fake-rp");
             std::fs::write(
                 &p,
-                format!("#!/bin/sh
-exec node "{}" "$@"
-", script.display()),
+                format!("#!/bin/sh\nexec node \"{}\" \"$@\"\n", script.display()),
             )
             .unwrap();
             let mut perms = std::fs::metadata(&p).unwrap().permissions();
@@ -483,10 +472,7 @@ exec node "{}" "$@"
                 .unwrap(),
             Some(Outcome::Done {
                 thread_id: "thr_123456789".into(),
-                reply: "Title: Fix clock
-
-Done."
-                    .into()
+                reply: "Title: Fix clock\n\nDone.".into()
             })
         );
         match wait_request_with(&bin, "thr_123456789", "req_need", 30, &cancel)
@@ -518,6 +504,11 @@ Done."
             }
             other => panic!("unexpected {other:?}"),
         }
+        let failed = wait_request_with(&bin, "thr_123456789", "req_fail", 30, &cancel)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(failed.contains("1") && failed.contains("model unavailable"));
         let refused = wait_request_with(&bin, "thr_123456789", "req_bad", 30, &cancel)
             .await
             .unwrap_err()
