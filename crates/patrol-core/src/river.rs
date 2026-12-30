@@ -368,7 +368,7 @@ fn cli_error(code: i32, out: &str, err: &str) -> String {
     }
 }
 
-fn short_id(id: &str) -> &str {
+pub fn short_id(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
 }
 

@@ -591,6 +591,15 @@ impl Patrol {
         self.model(wanted)
     }
 
+    fn review_model(&self) -> anyhow::Result<String> {
+        if self.choices().use_river_pilot {
+            let bin = crate::river::exe();
+            ensure!(bin.is_file(), "River Pilot CLI wasn't found at {}. Install River Pilot or set PULLPATROL_RIVER_PILOT.", bin.display());
+            return Ok("river-pilot".into());
+        }
+        self.start(&self.choices().review_model)
+    }
+
     /// The signed-in account.
     fn me(&self) -> String {
         self.book.lock().unwrap().repos.first().map(|r| r.viewer.clone()).unwrap_or_default()
@@ -611,6 +620,14 @@ impl Patrol {
     pub fn stop(&self, id: &str) {
         if let Some(c) = self.cancels.lock().unwrap().get(id) {
             c.cancel();
+        }
+        if let Some(r) = self.review(id).filter(|r| r.state == State::Running && !r.rp_thread.is_empty()) {
+            let tid = r.rp_thread;
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    let _ = crate::river::stop_thread(&tid).await;
+                });
+            }
         }
         if let Ok(w) = self.work(id) {
             if !w.session.is_empty() {
@@ -668,7 +685,7 @@ impl Patrol {
     }
     /// Wants a pull request to be reviewed. It starts as soon as a reviewer is free and nothing holds it up.
     pub fn want_review(self: &Arc<Self>, slug: &Slug, number: u64, title: &str, mut wish: Wish) -> anyhow::Result<()> {
-        self.start(&self.choices().review_model)?;
+        self.review_model()?;
         let repo = slug.to_string();
         if self.reviews.lock().unwrap().values().any(|r| r.repo == repo && r.number == number && r.work.is_empty() && r.state == State::Running) {
             return Ok(());
@@ -794,7 +811,7 @@ impl Patrol {
     }
 
     fn launch_review(self: &Arc<Self>, item: Item) {
-        let model = self.model(&self.choices().review_model);
+        let model = self.review_model();
         let mut r = Review::new(&item.repo, item.number, &item.title, model.as_deref().unwrap_or(""));
         self.tell_review(&r);
         let cancel = self.begin(&r.id);
@@ -903,7 +920,8 @@ impl Patrol {
                 kept
             }
             Ok(Ok((m, range, material, old, None))) => {
-                let done = review::run(review::Job { engine: &self.engine, mirror: &m, range, material, cancel, tell: &|r| self.tell_review(r) }, r).await;
+                let job = review::Job { engine: &self.engine, mirror: &m, range, material, cancel, tell: &|r| self.tell_review(r) };
+                let done = if r.model == "river-pilot" { review::run_river(job, r).await } else { review::run(job, r).await };
                 if done.again && done.whole() {
                     let (tokens, cost) = self.worth(old.as_ref());
                     let (less, cheaper) = (tokens.saturating_sub(done.usage.input + done.usage.output), cost - done.usage.cost);
@@ -955,7 +973,7 @@ impl Patrol {
     }
 
     async fn material(&self, slug: &Slug, page: PullPage, model: &str, wish: &str) -> Material {
-        let see = self.choices().pictures && self.engine.model(model).vision;
+        let see = model != "river-pilot" && self.choices().pictures && self.engine.model(model).vision;
         let pictures = if see { media::for_model(&page.html, slug).await } else { vec![] };
         let p = page.pull;
         let passed = page.checks.iter().filter(|c| c.state == "ok").map(|c| c.name.clone()).collect();
@@ -1207,7 +1225,7 @@ impl Patrol {
             if w.stage != Stage::Checking {
                 return Ok(());
             }
-            if (w.model == "river-pilot" || !w.rp_thread.is_empty()) && !self.engine.settings().ready() {
+            if (w.model == "river-pilot" || !w.rp_thread.is_empty()) && !self.choices().use_river_pilot && !self.engine.settings().ready() {
                 self.change_work(id, |w| {
                     w.stage = Stage::Ready;
                     w.notes.push("Self-review was skipped because no AI service is connected in PullPatrol.".into());
@@ -1360,7 +1378,7 @@ impl Patrol {
     }
 
     async fn review_work(self: &Arc<Self>, w: &Work, m: &Mirror, range: Range, cancel: &CancellationToken) -> anyhow::Result<Review> {
-        let model = self.model(&self.choices().review_model)?;
+        let model = self.review_model()?;
         let mut r = Review::new(&w.repo, 0, &w.title, &model);
         r.work.clone_from(&w.id);
         self.tell_review(&r);
@@ -1384,7 +1402,8 @@ impl Patrol {
         if let Some(o) = self.review(&w.review_before).filter(|o| o.whole() && o.head != range.head) {
             let _ = self.build_on(m, &range, &mut r, &o, &mut material, false).await;
         }
-        let done = review::run(review::Job { engine: &self.engine, mirror: m, range, material, cancel: cancel.clone(), tell: &|r| self.tell_review(r) }, r).await;
+        let job = review::Job { engine: &self.engine, mirror: m, range, material, cancel: cancel.clone(), tell: &|r| self.tell_review(r) };
+        let done = if model == "river-pilot" { review::run_river(job, r).await } else { review::run(job, r).await };
         let old: Vec<String> = self.reviews.lock().unwrap().values().filter(|x| x.work == w.id && x.id != done.id).map(|x| x.id.clone()).collect();
         old.iter().for_each(|g| self.drop_review(g));
         spend::add("review", &done.repo, done.usage.cost);

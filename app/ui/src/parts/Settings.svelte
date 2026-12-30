@@ -26,7 +26,7 @@
     ['send_back', 'Send blockers back once', 'The agent gets one round to repair what the reviewers confirmed'],
     ['pictures', 'Show pictures to the AI', 'From descriptions, if the model can see'],
     ['signature', 'Say that an AI helped', 'Adds a small line under what you post'],
-    ['use_river_pilot', 'Run agents in River Pilot', 'Hands each claimed issue or PR follow-up to its own River Pilot thread instead of the built-in agent'],
+    ['use_river_pilot', 'Run reviews and agents in River Pilot', 'Hands each PR review, claimed issue, and follow-up to its own River Pilot thread instead of the built-in AI'],
   ];
   const news: Flip[] = [
     ['notify', 'Tell me through Windows', 'When a review is finished, an agent has a question, its work is ready, or there is a new version. Only while this window is not in front'],

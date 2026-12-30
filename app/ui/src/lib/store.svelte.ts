@@ -464,7 +464,7 @@ class App {
   since(from: string) { return this.do<{ since: Since; files: DiffFile[] }>('pull_since', { repo: this.name, number: this.page!.pull.number, base: this.page!.pull.base, from }); }
 
   async review(numbers: number[], wish: Wish = {}) {
-    if (!this.settings?.ready) return void (this.sheet = 'settings');
+    if (!this.settings?.ready && !this.settings?.choices.use_river_pilot) return void (this.sheet = 'settings');
     for (const number of numbers) {
       const title = this.pulls?.items.find((p) => p.number === number)?.title ?? this.page?.pull.title ?? '';
       if ((await this.do('review', { repo: this.name, number, title, wish })) === undefined) break;
