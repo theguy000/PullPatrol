@@ -147,7 +147,7 @@
       {#key w.id}<div class="talk" use:follow.content>
       {#if log?.plan.length}<ul class="plan">{#each log.plan as p}<li class={p.status}><i></i>{p.text}</li>{/each}</ul>{/if}
       {#if log}<Steps entries={log.entries} running={log.running} text={log.text} dir={w.dir} />{/if}
-      {#if asks[0]}<p class="end wait" role="status"><Icon name="question" size={14} />It waits for your answer</p>{:else if busy}<p class="end faint" role="status"><span class="pulse">{stageName[w.stage]}</span>{#if doing}<span class="cut" title={doing}>{doing}</span>{/if}</p>{:else if !log && w.rp_thread}<p class="faint select">River Pilot thread {w.rp_thread}. Open River Pilot to see steps, commands, and approvals.</p>{:else if !log}<p class="faint">There are no steps yet.</p>{/if}
+      {#if asks[0]}<p class="end wait" role="status"><Icon name="question" size={14} />It waits for your answer</p>{:else if busy}<p class="end faint" role="status"><span class="pulse">{stageName[w.stage]}</span>{#if doing}<span class="cut" title={doing}>{doing}</span>{:else if w.rp_thread}<span class="cut select">River Pilot thread {w.rp_thread}</span>{/if}</p>{:else if !log && w.rp_thread}<p class="faint select">River Pilot thread {w.rp_thread}. Open River Pilot to see steps, commands, and approvals.</p>{:else if !log}<p class="faint">There are no steps yet.</p>{/if}
       </div>{/key}
     {/if}
   </div>

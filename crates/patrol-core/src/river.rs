@@ -14,7 +14,6 @@ pub struct Started {
     pub request_id: String,
 }
 
-#[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
     Done {
         thread_id: String,
@@ -29,13 +28,23 @@ pub enum Outcome {
         thread_id: String,
         request_id: String,
     },
+    Unreachable {
+        thread_id: String,
+        request_id: String,
+        error: String,
+    },
 }
-
 pub fn exe() -> PathBuf {
     if let Some(p) = std::env::var_os("PULLPATROL_RIVER_PILOT").filter(|v| !v.is_empty()) {
-        return PathBuf::from(p);
+        let pb = PathBuf::from(p);
+        if pb.components().count() == 1 {
+            if let Some(found) = find_name_on_path(&pb.to_string_lossy()) {
+                return found;
+            }
+        }
+        return pb;
     }
-    if let Some(found) = find_on_path() {
+    if let Some(found) = find_name_on_path("river-pilot") {
         return found;
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
@@ -53,10 +62,10 @@ pub fn exe() -> PathBuf {
     PathBuf::from("river-pilot")
 }
 
-fn find_on_path() -> Option<PathBuf> {
+fn find_name_on_path(name: &str) -> Option<PathBuf> {
     let paths = std::env::var_os("PATH")?;
     std::env::split_paths(&paths)
-        .flat_map(|d| [d.join("river-pilot.exe"), d.join("river-pilot")])
+        .flat_map(|d| [d.join(format!("{name}.exe")), d.join(name)])
         .find(|f| f.is_file())
 }
 
@@ -179,6 +188,11 @@ async fn wait_request_with(
         3 => Ok(Some(Outcome::Timeout {
             thread_id: thread_id.into(),
             request_id: request_id.into(),
+        })),
+        69 => Ok(Some(Outcome::Unreachable {
+            thread_id: thread_id.into(),
+            request_id: request_id.into(),
+            error: cli_error(code, &out, &err),
         })),
         _ => bail!("{}", cli_error(code, &out, &err)),
     }
@@ -392,6 +406,7 @@ if (sub === 'new') {
 Done.' }));
   else if (req === 'req_need') { console.log(JSON.stringify({ question: { threadId: 'thr_sub99999', prompt: 'Pick option A or B?' } })); process.exit(2); }
   else if (req === 'req_timeout') process.exit(3);
+  else if (req === 'req_offline') { console.log(JSON.stringify({ error: 'daemon offline' })); process.exit(69); }
   else if (req === 'req_hang') setTimeout(() => process.exit(0), 10000);
   else { console.error('boom'); process.exit(70); }
 } else if (sub === 'stop') {
@@ -493,6 +508,16 @@ Done."
                 request_id: "req_timeout".into()
             })
         );
+        match wait_request_with(&bin, "thr_123456789", "req_offline", 30, &cancel)
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            Outcome::Unreachable { error, .. } => {
+                assert!(error.contains("69") && error.contains("daemon offline"))
+            }
+            other => panic!("unexpected {other:?}"),
+        }
         let refused = wait_request_with(&bin, "thr_123456789", "req_bad", 30, &cancel)
             .await
             .unwrap_err()

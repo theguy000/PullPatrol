@@ -622,9 +622,11 @@ impl Patrol {
                     x.rp_waiting.clear();
                 });
                 let tid = w.rp_thread;
-                tokio::spawn(async move {
-                    let _ = crate::river::stop_thread(&tid).await;
-                });
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move {
+                        let _ = crate::river::stop_thread(&tid).await;
+                    });
+                }
             }
         }
     }
@@ -1262,10 +1264,12 @@ impl Patrol {
             Ok(Some(o)) => o,
             Ok(None) => bail!("Stopped."),
             Err(e) => {
-                let _ = self.change_work(&w.id, |x| {
-                    x.rp_request.clear();
-                    x.rp_waiting.clear();
-                });
+                if !self.closing.load(Ordering::Relaxed) {
+                    let _ = self.change_work(&w.id, |x| {
+                        x.rp_request.clear();
+                        x.rp_waiting.clear();
+                    });
+                }
                 return Err(e);
             }
         };
@@ -1298,6 +1302,16 @@ impl Patrol {
                     x.rp_waiting.clear();
                     x.stage = Stage::Stopped;
                     x.error = "Still running in River Pilot after 60 minutes. Click Go on to keep waiting.".into();
+                })?;
+                Ok(false)
+            }
+            crate::river::Outcome::Unreachable { thread_id, request_id, error } => {
+                self.change_work(&w.id, |x| {
+                    x.rp_thread = thread_id;
+                    x.rp_request = request_id;
+                    x.rp_waiting.clear();
+                    x.stage = Stage::Stopped;
+                    x.error = format!("{error} Click Go on to re-attach once River Pilot is back.");
                 })?;
                 Ok(false)
             }
