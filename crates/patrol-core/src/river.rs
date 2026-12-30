@@ -50,8 +50,8 @@ pub fn exe() -> PathBuf {
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         let base = PathBuf::from(local);
         for parts in [
-            ["River Pilot", "river-pilot.exe"],
-            ["Programs", "River Pilot", "river-pilot.exe"],
+            &["River Pilot", "river-pilot.exe"][..],
+            &["Programs", "River Pilot", "river-pilot.exe"][..],
         ] {
             let candidate = parts.iter().fold(base.clone(), |p, s| p.join(s));
             if candidate.is_file() {

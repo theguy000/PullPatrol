@@ -1157,7 +1157,7 @@ impl Patrol {
         } else {
             let live = self.engine.create(&dir, Some(match c.mode.as_str() { "ask" => Mode::Ask, _ => Mode::Auto }))?;
             self.engine.change_meta(&live.id, |x| x.model = w.model.clone())?;
-            live.id
+            live.id.clone()
         };
         let w = self.change_work(id, |w| {
             (w.dir, w.branch, w.from, w.session, w.notes) = (dir.to_string_lossy().into(), branch, from.clone(), session, notes);
