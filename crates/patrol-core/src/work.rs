@@ -64,6 +64,11 @@ pub struct Work {
     pub head: String,
     /// The agent's session.
     pub session: String,
+    /// River Pilot thread and active request, when this work runs in River Pilot.
+    pub rp_thread: String,
+    pub rp_request: String,
+    /// What River Pilot is waiting for from the user (exit code 2), if anything.
+    pub rp_waiting: String,
     pub model: String,
     /// The agent's own report.
     pub report: String,
@@ -129,12 +134,13 @@ impl Work {
     /// Takes over what the session's log says: the last answer, and the commands with their real results.
     pub fn read_log(&mut self, entries: &[Entry]) {
         let mut calls = std::collections::HashMap::new();
+        let mut last_report = self.report.clone();
         self.ran.clear();
         for e in entries {
             match e {
                 Entry::Assistant { text, calls: c, .. } => {
                     if !text.trim().is_empty() && c.is_empty() {
-                        self.report = text.trim().into();
+                        last_report = text.trim().into();
                     }
                     calls.extend(c.iter().map(|c| (c.id.clone(), c.args.clone())));
                 }
@@ -146,6 +152,11 @@ impl Work {
                 _ => {}
             }
         }
+        self.set_report(&last_report);
+    }
+
+    pub fn set_report(&mut self, report: &str) {
+        self.report = report.trim().into();
         let (title, body) = split_title(&self.report);
         if self.pr_number > 0 {
             // The pull request keeps its own text. This is about the commits that come after it.
@@ -305,6 +316,9 @@ mod tests {
         w.pr_number = 12;
         w.read_log(&[said("Title: Name the constant\n\nIt has a name now.", vec![])]);
         assert_eq!((w.more_title.as_str(), w.more.as_str(), w.pr_body.as_str()), ("Name the constant", "It has a name now.", "Done.\n\nFixes #7."));
+        let mut rp = Work { issue: 9, title: "Fallback title".into(), rp_thread: "thr_abc".into(), ..Default::default() };
+        rp.set_report("Title: Fix River Pilot\n\nAll green.");
+        assert_eq!((rp.pr_title.as_str(), rp.pr_body.as_str()), ("Fix River Pilot", "All green.\n\nCloses #9"));
         let t = again(&w, &Echo { failed: vec![("test".into(), Some("not ok 1".into())), ("lint".into(), None)], said: vec![Said { author: "joan".into(), text: "Why 24?".into(), path: "a.rs".into(), line: 3, ..Default::default() }], conflicts: Some(vec!["a.rs".into()]), ..Default::default() });
         assert!(t.contains("on a.rs:3: Why 24?") && t.contains("not ok 1") && t.contains("isn't available") && t.contains("begun to merge") && t.contains("- a.rs"));
     }

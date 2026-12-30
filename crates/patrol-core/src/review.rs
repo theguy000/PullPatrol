@@ -192,6 +192,9 @@ pub struct Review {
     pub again: bool,
     /// The change itself was the same as before, so the review before was taken over and no AI was asked.
     pub kept: bool,
+    /// River Pilot thread and active request when this review runs in River Pilot.
+    pub rp_thread: String,
+    pub rp_request: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -668,9 +671,30 @@ pub struct Job<'a> {
 pub async fn run(job: Job<'_>, review: Review) -> Review {
     let shared = Mutex::new(review);
     let done = work(&job, &shared).await;
+    finish_review(&job, shared, done)
+}
+
+/// Runs a PR review inside a single River Pilot thread on a detached checkout at `range.head`.
+pub async fn run_river(job: Job<'_>, review: Review) -> Review {
+    let shared = Mutex::new(review);
+    let done = work_river(&job, &shared).await;
+    finish_review(&job, shared, done)
+}
+
+fn update_review(shared: &Mutex<Review>, tell: &(dyn Fn(&Review) + Sync), f: impl FnOnce(&mut Review)) {
+    let copy = {
+        let mut r = shared.lock().unwrap();
+        f(&mut r);
+        r.clone()
+    };
+    tell(&copy);
+}
+
+fn finish_review(job: &Job<'_>, shared: Mutex<Review>, done: anyhow::Result<()>) -> Review {
     let mut r = shared.into_inner().unwrap();
     r.finished = now_ms();
     r.step.clear();
+    r.rp_request.clear();
     match done {
         Ok(()) => r.state = State::Done,
         Err(_) if job.cancel.is_cancelled() => r.state = State::Stopped,
@@ -684,6 +708,214 @@ pub async fn run(job: Job<'_>, review: Review) -> Review {
     }
     (job.tell)(&r);
     r
+}
+
+async fn work_river(job: &Job<'_>, shared: &Mutex<Review>) -> anyhow::Result<()> {
+    let files = job.mirror.diff(&job.range).await?;
+    anyhow::ensure!(!files.is_empty(), "There is no change to look at. The branch holds nothing that {} doesn't have.", if job.range.base == job.range.onto { "its base" } else { "the base branch" });
+    let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
+    let rules = rules::read(job.mirror, &job.range.onto, &paths).await?;
+    let wires = tripwire::look(&files, &format!("{}\n{}", job.material.title, job.material.description));
+    let (id, repo, number, pr_title, since, earlier) = shared.lock().map(|r| (r.id.clone(), r.repo.clone(), r.number, r.title.clone(), r.since.clone(), r.earlier.clone())).unwrap();
+    let earlier_ids: Vec<String> = earlier.iter().map(|e| e.id.clone()).collect();
+    update_review(shared, job.tell, |r| {
+        (r.base, r.head) = (job.range.base.clone(), job.range.head.clone());
+        (r.rules, r.wires, r.files) = (rules.clone(), wires.clone(), files.len());
+        r.again = job.material.before.is_some();
+        r.step = "Preparing checkout for River Pilot".into();
+    });
+    let wt = ghost_core::util::home().join("review-work").join(&id);
+    job.mirror.copy_detached(&wt, &job.range.head).await?;
+    let res = run_river_in(&wt, job, shared, &files, &rules, &wires, &id, &repo, number, &pr_title, since.as_ref(), &earlier, &earlier_ids).await;
+    job.mirror.drop_detached(&wt).await;
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_river_in(wt: &std::path::Path, job: &Job<'_>, shared: &Mutex<Review>, files: &[File], rules: &[Rule], wires: &[Wire], id: &str, repo: &str, number: u64, pr_title: &str, since: Option<&Since>, earlier: &[Earlier], earlier_ids: &[String]) -> anyhow::Result<()> {
+    let (mat, shown) = material(&job.material, files, wires, rules, since.map(|s| (s, earlier)), 120_000);
+    let prompt = river_prompt(&mat, &job.range, earlier_ids);
+    let title = if number > 0 { format!("Review {repo}#{number} {}", clip(pr_title, 70)) } else { format!("Self-review {repo} {}", clip(pr_title, 70)) };
+    update_review(shared, job.tell, |r| {
+        r.step = "Reviewing in River Pilot".into();
+        for a in &mut r.axes {
+            a.state = State::Running;
+            a.step = "Reviewing in River Pilot".into();
+        }
+    });
+    let started = crate::river::start_thread(wt, &title, &format!("{id}-start"), &prompt).await?;
+    update_review(shared, job.tell, |r| {
+        r.rp_thread.clone_from(&started.thread_id);
+        r.rp_request.clone_from(&started.request_id);
+        r.step = format!("Reviewing in River Pilot ({})", crate::river::short_id(&started.thread_id));
+    });
+    let (mut tid, mut rid) = (started.thread_id, started.request_id);
+    for attempt in 0..2 {
+        let Some(outcome) = crate::river::wait_request(&tid, &rid, 3600, &job.cancel).await? else { anyhow::bail!("Stopped.") };
+        let reply = match outcome {
+            crate::river::Outcome::Done { thread_id, reply } => { tid = thread_id; reply }
+            crate::river::Outcome::NeedsYou { thread_id, message, .. } => {
+                update_review(shared, job.tell, |r| r.rp_thread.clone_from(&thread_id));
+                anyhow::bail!("River Pilot needs your answer in thread {}: {}", crate::river::short_id(&thread_id), clip(&message, 300));
+            }
+            crate::river::Outcome::Timeout { thread_id, .. } => {
+                update_review(shared, job.tell, |r| r.rp_thread.clone_from(&thread_id));
+                anyhow::bail!("River Pilot review timed out in thread {}.", crate::river::short_id(&thread_id));
+            }
+            crate::river::Outcome::Unreachable { thread_id, error, .. } => {
+                update_review(shared, job.tell, |r| r.rp_thread.clone_from(&thread_id));
+                anyhow::bail!("{error}");
+            }
+        };
+        match parse_river_review(&reply, earlier_ids) {
+            Ok(parsed) => {
+                update_review(shared, job.tell, |r| {
+                    r.rp_thread.clone_from(&tid);
+                    r.rp_request.clear();
+                    apply_river_review(r, &parsed, files, &shown, !job.material.failing.is_empty());
+                });
+                return Ok(());
+            }
+            Err(err) if attempt == 0 => {
+                update_review(shared, job.tell, |r| r.step = "Asking River Pilot to format its review".into());
+                let repair = format!("Your review couldn't be parsed ({err}). Reply with only a single ```json ... ``` block matching the schema from the first message, with no extra text.");
+                rid = crate::river::send_message(&tid, &format!("{id}-fix"), &repair, false).await?;
+                update_review(shared, job.tell, |r| {
+                    r.rp_thread.clone_from(&tid);
+                    r.rp_request.clone_from(&rid);
+                });
+            }
+            Err(err) => {
+                update_review(shared, job.tell, |r| {
+                    r.rp_thread.clone_from(&tid);
+                    r.draft = clip(&reply, 20_000);
+                });
+                anyhow::bail!("River Pilot finished thread {}, but its reply wasn't valid review JSON: {err}", crate::river::short_id(&tid));
+            }
+        }
+    }
+    unreachable!()
+}
+
+fn river_prompt(mat: &str, range: &Range, earlier_ids: &[String]) -> String {
+    let earlier_note = if earlier_ids.is_empty() { String::new() } else { format!("\n- Include an `earlier` entry for every id from the last review: {}.", earlier_ids.join(", ")) };
+    format!(
+        "{SYSTEM}\n\n\
+# River Pilot instructions\n\
+- Your working folder is a detached read-only checkout at `{head}` (base `{base}`, target `{onto}`).\n\
+- Do NOT edit files, commit, push, create branches, or post to GitHub. You may read files, search the repo, and run read-only `git` commands.\n\
+- Review this change carefully across all three axes (`works`, `safe`, `fits`), then act as the `lead` to verify every finding and write the maintainer summary and author message.\n\
+- Do not claim you ran or tested anything unless you actually ran a read-only check.\n\n\
+# The three axes\n\n## works\n{works}\n\n## safe\n{safe}\n\n## fits\n{fits}\n\n\
+# Lead check\n{LEAD}\n\n\
+# Output format\n\
+Reply with a single ```json ... ``` code block matching this exact shape (no tool call needed):{earlier_note}\n\
+```json\n\
+{{\n\
+  \"axes\": [\n\
+    {{ \"id\": \"works\", \"grade\": \"pass|concerns|fail\", \"headline\": \"one plain sentence\", \"checked\": [\"2 to 6 short lines\"] }},\n\
+    {{ \"id\": \"safe\", \"grade\": \"pass|concerns|fail\", \"headline\": \"one plain sentence\", \"checked\": [\"2 to 6 short lines\"] }},\n\
+    {{ \"id\": \"fits\", \"grade\": \"pass|concerns|fail\", \"headline\": \"one plain sentence\", \"checked\": [\"2 to 6 short lines\"] }}\n\
+  ],\n\
+  \"findings\": [\n\
+    {{ \"id\": \"works-1\", \"axis\": \"works|safe|fits\", \"weight\": \"blocker|warning|note\", \"title\": \"under 12 words\", \"explain\": \"1 to 4 sentences\", \"path\": \"relative/path\", \"line\": 12, \"end\": 12, \"fix\": \"one sentence\", \"replace\": \"optional exact replacement\", \"status\": \"confirmed|unsure|dropped\", \"why\": \"one sentence from the code\" }}\n\
+  ],\n\
+  \"earlier\": [\n\
+    {{ \"id\": \"before-1\", \"now\": \"solved|open|unsure\", \"why\": \"one sentence from the code\" }}\n\
+  ],\n\
+  \"summary\": \"1 to 3 plain sentences\",\n\
+  \"adds\": [\"new behaviour\"],\n\
+  \"changes\": [\"changed behaviour\"],\n\
+  \"removes\": [\"removed behaviour\"],\n\
+  \"impact\": \"one sentence\",\n\
+  \"try_it\": [\"1 to 5 manual check steps\"],\n\
+  \"mismatch\": \"where description and code disagree, or empty\",\n\
+  \"recommend\": \"approve|request_changes|comment|decline\",\n\
+  \"why\": \"one sentence reason for recommendation\",\n\
+  \"message\": \"friendly direct Markdown message to the author\"\n\
+}}\n\
+```\n\n\
+{mat}",
+        head = range.head, base = range.base, onto = range.onto, works = question("works"), safe = question("safe"), fits = question("fits"),
+    )
+}
+
+fn extract_json(reply: &str) -> Option<Value> {
+    let mut rest = reply;
+    while let Some(pos) = rest.find("```") {
+        let after = &rest[pos + 3..];
+        let body_start = after.find('\n')? + 1;
+        let tail = &after[body_start..];
+        let Some(end) = tail.find("```") else { break };
+        if let Ok(v) = serde_json::from_str::<Value>(tail[..end].trim()) {
+            if v.is_object() { return Some(v); }
+        }
+        rest = &tail[end + 3..];
+    }
+    let (start, end) = (reply.find('{')?, reply.rfind('}')?);
+    (end >= start).then(|| serde_json::from_str::<Value>(&reply[start..=end]).ok())?
+}
+
+fn parse_river_review(reply: &str, earlier_ids: &[String]) -> Result<Value, String> {
+    let v = extract_json(reply).ok_or_else(|| "no JSON object found in reply".to_string())?;
+    need(&v, &["summary", "why", "message"])?;
+    if serde_json::from_value::<Choice>(v["recommend"].clone()).is_err() {
+        return Err("`recommend` has to be approve, request_changes, comment or decline".into());
+    }
+    let Some(findings) = v["findings"].as_array() else { return Err("`findings` has to be a list, which may be empty".into()) };
+    for x in findings {
+        need(x, &["title", "explain"])?;
+        weight(&x["weight"]).ok_or("each finding needs a `weight` of blocker, warning or note")?;
+    }
+    if let Some(axes) = v["axes"].as_array() {
+        for a in axes {
+            if serde_json::from_value::<Grade>(a["grade"].clone()).is_err() {
+                return Err("each axis `grade` has to be pass, concerns or fail".into());
+            }
+        }
+    }
+    let given: Vec<&str> = v["earlier"].as_array().into_iter().flatten().filter(|e| e["now"].is_string()).filter_map(|f| f["id"].as_str()).collect();
+    if let Some(id) = earlier_ids.iter().find(|i| !given.contains(&i.as_str())) {
+        return Err(format!("`earlier` has no decision yet about {id}"));
+    }
+    Ok(v)
+}
+
+fn apply_river_review(r: &mut Review, v: &Value, files: &[File], shown: &BTreeSet<String>, failing: bool) {
+    r.unread = files.iter().filter(|f| !shown.contains(&f.path) && !f.binary && !f.hunks.is_empty()).map(|f| f.path.clone()).collect();
+    for a in &mut r.axes {
+        a.state = State::Done;
+        a.step.clear();
+        a.steps = 1;
+        if let Some(e) = v["axes"].as_array().into_iter().flatten().find(|x| x["id"].as_str() == Some(a.id.as_str())) {
+            (a.headline, a.checked, a.grade) = (text(&e["headline"]), strings(&e["checked"]), serde_json::from_value(e["grade"].clone()).ok());
+        }
+    }
+    r.findings.clear();
+    for (n, f) in v["findings"].as_array().into_iter().flatten().take(40).enumerate() {
+        let axis = f["axis"].as_str().filter(|s| AXES.contains(s)).unwrap_or("works").to_string();
+        let id = Some(text(&f["id"])).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("{axis}-{}", n + 1));
+        let (line, path) = (f["line"].as_u64().unwrap_or(0) as u32, text(&f["path"]).replace('\\', "/"));
+        let end = (f["end"].as_u64().unwrap_or(0) as u32).max(line);
+        let status = f["status"].as_str().filter(|s| ["confirmed", "unsure", "dropped"].contains(s)).unwrap_or("confirmed").into();
+        r.findings.push(Finding {
+            replace: f["replace"].as_str().and_then(|t| proposed(files, &path, line, end, t)),
+            id, axis, weight: weight(&f["weight"]).unwrap_or_default(), title: clip(&text(&f["title"]), 160), explain: text(&f["explain"]), path, line, end, fix: text(&f["fix"]), status, why: text(&f["why"]),
+        });
+    }
+    for e in &mut r.earlier {
+        let Some(d) = v["earlier"].as_array().into_iter().flatten().find(|d| d["id"] == e.id.as_str()) else { continue };
+        (e.now, e.why) = (d["now"].as_str().filter(|s| ["solved", "open"].contains(s)).unwrap_or("unsure").into(), text(&d["why"]));
+    }
+    r.findings.sort_by_key(|f| (f.status == "dropped", std::cmp::Reverse(f.weight)));
+    for a in r.axes.iter_mut().filter(|a| a.state == State::Done) {
+        let still = r.earlier.iter().filter(|e| e.axis == a.id && e.now == "open").map(|e| e.weight);
+        let worst = r.findings.iter().filter(|f| f.axis == a.id && f.status != "dropped").map(|f| if f.status == "confirmed" { f.weight } else { f.weight.min(Weight::Warning) }).chain(still).max();
+        a.grade = Some(match worst { Some(Weight::Blocker) => Grade::Fail, Some(Weight::Warning) => Grade::Concerns, _ => Grade::Pass });
+    }
+    r.brief = Some(Brief { summary: text(&v["summary"]), adds: strings(&v["adds"]), changes: strings(&v["changes"]), removes: strings(&v["removes"]), impact: text(&v["impact"]), try_it: strings(&v["try_it"]), mismatch: text(&v["mismatch"]) });
+    r.verdict = Some(decide(r, serde_json::from_value(v["recommend"].clone()).unwrap_or_default(), &text(&v["why"]), failing));
+    r.draft = text(&v["message"]);
 }
 
 async fn work(job: &Job<'_>, shared: &Mutex<Review>) -> anyhow::Result<()> {
@@ -997,5 +1229,28 @@ mod tests {
         let (t, shown) = material(&m, &[file("big.rs", 900), file("small.rs", 3), file("Cargo.lock", 200)], &[], &[], None, 20_000);
         assert_eq!(shown.into_iter().collect::<Vec<_>>(), ["small.rs"]);
         assert!(t.contains("read_diff") && t.contains("big.rs (+0 -0)") && t.contains("### small.rs") && t.contains("for the first time"));
+    }
+
+    #[test]
+    fn parses_river_review_json() {
+        let reply = "Here is the review:\n```json\n{\
+\"axes\":[{\"id\":\"works\",\"grade\":\"fail\",\"headline\":\"Drops errors\",\"checked\":[\"src/lib.rs\"]},{\"id\":\"safe\",\"grade\":\"pass\",\"headline\":\"Clean\",\"checked\":[]},{\"id\":\"fits\",\"grade\":\"pass\",\"headline\":\"Matches\",\"checked\":[]}],\
+\"findings\":[{\"id\":\"works-1\",\"axis\":\"works\",\"weight\":\"blocker\",\"title\":\"Swallows IO error\",\"explain\":\"Errors are ignored.\",\"path\":\"a.rs\",\"line\":4,\"end\":4,\"fix\":\"Return the error.\",\"replace\":\"zwei\",\"status\":\"confirmed\",\"why\":\"Seen on line 4.\"}],\
+\"earlier\":[{\"id\":\"before-1\",\"now\":\"solved\",\"why\":\"Fixed now.\"}],\
+\"summary\":\"Adds helper.\",\"adds\":[\"helper\"],\"changes\":[],\"removes\":[],\"impact\":\"Callers.\",\"try_it\":[\"Run it\"],\"mismatch\":\"\",\"recommend\":\"approve\",\"why\":\"Looks fine.\",\"message\":\"Please fix line 4.\"\
+}\n```";
+        let v = parse_river_review(reply, &["before-1".into()]).unwrap();
+        let files = crate::diff::parse("diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -3,2 +3,3 @@\n one\n+two\n three\n");
+        let mut r = Review::new("a/b", 1, "T", "river-pilot");
+        r.earlier.push(Earlier { id: "before-1".into(), axis: "safe".into(), ..Default::default() });
+        let shown = BTreeSet::from(["a.rs".to_string()]);
+        apply_river_review(&mut r, &v, &files, &shown, false);
+        assert_eq!(r.axes[0].grade, Some(Grade::Fail));
+        assert_eq!(r.findings.len(), 1);
+        assert_eq!(r.findings[0].replace.as_deref(), Some("zwei"));
+        assert_eq!(r.earlier[0].now, "solved");
+        assert_eq!(r.verdict.as_ref().unwrap().choice, Choice::RequestChanges);
+        assert!(parse_river_review("just prose", &[]).is_err());
+        assert!(parse_river_review(reply, &["before-2".into()]).is_err());
     }
 }

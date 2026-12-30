@@ -114,7 +114,7 @@
 {:else}
   <header>
     <div class="title"><h1 class="select">{w.title}</h1><button class="icon" title="Open the issue on GitHub" aria-label="Open the issue on GitHub" onclick={() => app.link(w.url)}><Icon name="link" /></button></div>
-    <p class="by"><span>{w.feature ? 'Feature request' : 'Issue'} {w.repo}#{w.issue}</span>{#if w.files.length}<span class="n"><span class="ok">+{w.added}</span> <span class="bad">−{w.removed}</span></span>{/if}<span class="faint">{model(w.model)}{money(w.cost) ? `, ${money(w.cost)}` : ''}</span><span class="faint">{ago(w.updated)}</span>{#if w.stage === 'opened' && !w.over && checking[w.pr_checks]}{@const c = checking[w.pr_checks]}<span class="chip tone-{c[0]}"><Icon name={c[1]} size={12} />{c[2]}</span>{/if}{#if log?.trust && w.stage !== 'opened'}<span class="chip tone-wait"><Icon name="terminal" size={12} />{log.sites ? 'Runs commands without asking' : 'Runs commands without asking, except for websites'}</span><button class="link" onclick={() => app.do('trust', { session: w.session, on: false })}>Ask again</button>{/if}</p>
+    <p class="by"><span>{w.feature ? 'Feature request' : 'Issue'} {w.repo}#{w.issue}</span>{#if w.files.length}<span class="n"><span class="ok">+{w.added}</span> <span class="bad">−{w.removed}</span></span>{/if}<span class="faint">{w.rp_thread ? `River Pilot · ${w.rp_thread.slice(0, 8)}` : w.model === 'river-pilot' ? 'River Pilot' : `${model(w.model)}${money(w.cost) ? `, ${money(w.cost)}` : ''}`}</span><span class="faint">{ago(w.updated)}</span>{#if w.stage === 'opened' && !w.over && checking[w.pr_checks]}{@const c = checking[w.pr_checks]}<span class="chip tone-{c[0]}"><Icon name={c[1]} size={12} />{c[2]}</span>{/if}{#if log?.trust && w.stage !== 'opened'}<span class="chip tone-wait"><Icon name="terminal" size={12} />{log.sites ? 'Runs commands without asking' : 'Runs commands without asking, except for websites'}</span><button class="link" onclick={() => app.do('trust', { session: w.session, on: false })}>Ask again</button>{/if}</p>
     <ol class="track" aria-label="Progress">{#each track as [name], i}<li class:done={i < at} class:now={i === at} class:pulse={i === at && busy} aria-current={i === at ? 'step' : undefined}><i></i>{name}</li>{/each}</ol>
     <div class="tabs" role="tablist">
       {#if w.report}<button role="tab" aria-selected={tab === 'result'} class:on={tab === 'result'} onclick={() => (tab = 'result')}>Result</button>{/if}
@@ -125,7 +125,8 @@
   </header>
 
   <div class="body" role="tabpanel" bind:this={box} use:follow.frame>
-    {#if w.error}<p class="trouble select"><Icon name="warn" />{w.error}</p>{/if}
+    {#if w.rp_waiting}<p class="trouble select"><Icon name="question" /><span>{w.rp_waiting} Answer in River Pilot, then click Go on to continue waiting.</span></p>{/if}
+    {#if w.error && w.error !== w.rp_waiting}<p class="trouble select"><Icon name="warn" />{w.error}</p>{/if}
     {#if w.pr_news && w.stage === 'opened'}<p class="trouble"><Icon name={w.pr_news === 'Approved' ? 'check' : 'warn'} /><span>Pull request #{w.pr_number}: {w.pr_news.toLowerCase()}.</span></p>{/if}
     {#each w.notes as n}<p class="trouble soft select"><Icon name="warn" />{n}</p>{/each}
     {#if tab === 'result'}
@@ -136,6 +137,7 @@
       {#if w.ran.length}
         <section><h3>What really ran</h3><p class="faint">From the log, not from what the agent says.</p>
           <ul>{#each w.ran as x}<li><b class={x.ok ? 'ok' : 'bad'} title={x.ok ? 'Worked' : 'Failed'}>{x.ok ? '✓' : '✕'}</b><span><span class="select mono">{x.command}</span>{#if x.about}<small>{x.about}{x.ok ? '' : `, exit code ${x.exit ?? 'unknown'}`}</small>{/if}</span></li>{/each}</ul></section>
+      {:else if w.rp_thread}<p class="soft">Ran in River Pilot thread {w.rp_thread.slice(0, 8)}. Check River Pilot for its command log.</p>
       {:else}<p class="soft">It ran no commands, so nothing was tested.</p>{/if}
     {:else if tab === 'files'}
       {#if more && w.head !== w.pushed}<div class="seg" role="radiogroup" aria-label="Which changes"><button role="radio" aria-checked={!onlyNew} class:on={!onlyNew} onclick={() => { onlyNew = false; files = null; }}>Everything</button><button role="radio" aria-checked={onlyNew} class:on={onlyNew} onclick={() => { onlyNew = true; files = null; }}>Not on GitHub yet</button></div>{/if}
@@ -145,7 +147,7 @@
       {#key w.id}<div class="talk" use:follow.content>
       {#if log?.plan.length}<ul class="plan">{#each log.plan as p}<li class={p.status}><i></i>{p.text}</li>{/each}</ul>{/if}
       {#if log}<Steps entries={log.entries} running={log.running} text={log.text} dir={w.dir} />{/if}
-      {#if asks[0]}<p class="end wait" role="status"><Icon name="question" size={14} />It waits for your answer</p>{:else if busy}<p class="end faint" role="status"><span class="pulse">{stageName[w.stage]}</span>{#if doing}<span class="cut" title={doing}>{doing}</span>{/if}</p>{:else if !log}<p class="faint">There are no steps yet.</p>{/if}
+      {#if asks[0]}<p class="end wait" role="status"><Icon name="question" size={14} />It waits for your answer</p>{:else if busy}<p class="end faint" role="status"><span class="pulse">{stageName[w.stage]}</span>{#if doing}<span class="cut" title={doing}>{doing}</span>{:else if w.rp_thread}<span class="cut select">River Pilot thread {w.rp_thread}</span>{/if}</p>{:else if !log && w.rp_thread}<p class="faint select">River Pilot thread {w.rp_thread}. Open River Pilot to see steps, commands, and approvals.</p>{:else if !log}<p class="faint">There are no steps yet.</p>{/if}
       </div>{/key}
     {/if}
   </div>

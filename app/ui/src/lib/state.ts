@@ -141,7 +141,7 @@ export function issueStanding(i: Issue, t: Triage | undefined, w: Work | undefin
 
 /** How a claimed work stands. `asks` means its agent has a question. */
 export function workStanding(w: Work, asks: boolean): Standing {
-  if (asks) return stand('question', 'turn/ask', 'Has a question for you');
+  if (asks) return stand('question', 'turn/ask', w.rp_waiting ? 'River Pilot needs your answer' : 'Has a question for you');
   if (w.over) return stand(w.over === 'merged' ? 'merged' : 'closed', 'over', standName(w));
   if (w.stage === 'ready' || w.stage === 'nothing') return stand('ready', 'ready', standName(w));
   if (w.stage === 'failed') return stand('failed', 'turn/trouble', standName(w));

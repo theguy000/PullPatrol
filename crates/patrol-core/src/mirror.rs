@@ -339,6 +339,33 @@ impl Mirror {
         let _ = git_net(&self.dir, &["gc", "--auto", "-q"]).await;
     }
 
+    /// A detached working copy at one commit, for read-only tools such as River Pilot reviews.
+    pub async fn copy_detached(&self, to: &Path, at: &str) -> anyhow::Result<()> {
+        let gate = gate(&self.dir);
+        let _hold = gate.lock().await;
+        let _ = git(&self.dir, &["worktree", "prune"]).await;
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        git_bytes(&self.dir, &["worktree", "add", "-q", "--detach", &to.to_string_lossy(), at], LONG).await?;
+        Ok(())
+    }
+
+    /// Removes a detached working copy created by `copy_detached`.
+    pub async fn drop_detached(&self, at: &Path) {
+        let gate = gate(&self.dir);
+        let _hold = gate.lock().await;
+        if at.is_dir() {
+            let gone = at.with_extension("gone");
+            if std::fs::rename(at, &gone).is_ok() {
+                let _ = std::fs::remove_dir_all(&gone);
+            } else {
+                let _ = git(&self.dir, &["worktree", "remove", "--force", &at.to_string_lossy()]).await;
+            }
+        }
+        let _ = git(&self.dir, &["worktree", "prune"]).await;
+    }
+
     /// Takes a working copy away. The folder is renamed first, which fails as a whole while a program still uses it.
     pub async fn drop_copy(&self, at: &Path, branch: &str) -> anyhow::Result<()> {
         let gate = gate(&self.dir);
