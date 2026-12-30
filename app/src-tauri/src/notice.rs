@@ -45,11 +45,13 @@ impl Told {
                 let title = match w.stage {
                     Stage::Ready if w.pr_number > 0 => "An agent has answered",
                     Stage::Ready => "An agent's work is ready",
+                    Stage::Stopped if !w.rp_waiting.is_empty() => "River Pilot needs your answer",
                     Stage::Failed => "An agent couldn't go on",
                     Stage::Nothing => "An agent found nothing to change",
                     _ => "",
                 };
-                (w.id.clone(), format!("{:?}", w.stage), Notice { title: title.into(), text: w.title.clone(), repo: w.repo.clone(), work: w.id.clone(), ..Default::default() })
+                let text = if !w.rp_waiting.is_empty() { w.rp_waiting.clone() } else { w.title.clone() };
+                (w.id.clone(), format!("{:?}:{}", w.stage, w.rp_waiting), Notice { title: title.into(), text, repo: w.repo.clone(), work: w.id.clone(), ..Default::default() })
             }
             News::Agent { event } => match &event.kind {
                 Kind::Ask { ask } => (ask.id.clone(), String::new(), Notice { title: "An agent has a question".into(), text: ask.title.clone(), session: event.session.clone(), ..Default::default() }),
@@ -135,5 +137,9 @@ mod tests {
         let update = News::Update { update: new };
         assert!(told.worth(&update).is_some_and(|n| n.title == "PullPatrol 0.3.0 is out") && told.worth(&update).is_none());
         assert!(told.worth(&work(Stage::Working)).is_none() && told.worth(&work(Stage::Ready)).is_some());
+        let waiting = News::Work { work: Box::new(Work { id: "wr".into(), stage: Stage::Stopped, rp_waiting: "Choose A?".into(), ..Default::default() }) };
+        let n = told.worth(&waiting).unwrap();
+        assert_eq!((n.title.as_str(), n.text.as_str()), ("River Pilot needs your answer", "Choose A?"));
+        assert!(told.worth(&waiting).is_none());
     }
 }

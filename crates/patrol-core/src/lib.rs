@@ -12,6 +12,7 @@ pub mod post;
 pub mod proc;
 pub mod queue;
 pub mod review;
+pub mod river;
 pub mod rules;
 pub mod spend;
 pub mod store;

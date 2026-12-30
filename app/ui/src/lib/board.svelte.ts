@@ -52,7 +52,7 @@ class Board {
   pulls = $derived<Row[]>(app.shown.pulls === 'open' ? (app.pulls?.items ?? []).map((p) => this.pull(p)) : []);
   issues = $derived<Row[]>(app.shown.issues === 'open' ? (app.issues?.items ?? []).map((i) => this.issue(i)) : []);
   agents = $derived<Row[]>([
-    ...app.works.map((w): Row => { const s = workStanding(w, app.asks(w).length > 0); return { id: w.id, work: w, s, busy: s.part === 'now' }; }),
+    ...app.works.map((w): Row => { const s = workStanding(w, app.asks(w).length > 0 || !!w.rp_waiting); return { id: w.id, work: w, s, busy: s.part === 'now' }; }),
     ...app.teams.flatMap((t) => t.people.flatMap((p) => p.busy.filter((b) => b.kind === 'agent').map((b): Row => ({ id: `${p.name}:${b.id}`, mate: { name: p.name, b }, s: { id: 'agent', group: 'team', part: '', tone: 'calm', icon: 'person', text: `${p.name}: ${(stageName[b.stage as keyof typeof stageName] ?? 'at work').toLowerCase()}`, more: '' } })))),
   ]);
   inbox = $derived<Row[]>(app.inbox.filter((n) => n.group !== 'new').map((n): Row => ({ id: nid(n), need: n, s: { id: n.state, group: 'all', part: n.group, tone: (signs[n.state] ?? signs.new)[0], icon: (signs[n.state] ?? signs.new)[1], text: n.why, more: '' } })));

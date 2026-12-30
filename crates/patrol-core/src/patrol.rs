@@ -108,6 +108,8 @@ pub struct Patrol {
     queue_told: Mutex<String>,
     /// This is the app, and not the tool for the terminal, so what waits is kept for the next start.
     settled: AtomicBool,
+    /// True during app shutdown so active River Pilot waits stay persisted for re-attach on restart.
+    closing: AtomicBool,
     agent_seats: Arc<Semaphore>,
     teams: Teams,
     gather: tokio::sync::Notify,
@@ -210,6 +212,7 @@ impl Patrol {
             queue: Mutex::new(Queue::load()),
             queue_told: Default::default(),
             settled: Default::default(),
+            closing: Default::default(),
             agent_seats: Arc::new(Semaphore::new(a)),
             teams: Default::default(),
             gather: Default::default(),
@@ -610,12 +613,50 @@ impl Patrol {
             c.cancel();
         }
         if let Ok(w) = self.work(id) {
-            self.engine.stop(&w.session);
+            if !w.session.is_empty() {
+                self.engine.stop(&w.session);
+            }
+            if (w.busy() || !w.rp_request.is_empty()) && !w.rp_thread.is_empty() {
+                let _ = self.change_work(id, |x| {
+                    x.rp_request.clear();
+                    x.rp_waiting.clear();
+                });
+                let tid = w.rp_thread;
+                tokio::spawn(async move {
+                    let _ = crate::river::stop_thread(&tid).await;
+                });
+            }
         }
     }
     pub fn stop_all(&self) {
+        self.closing.store(true, Ordering::Relaxed);
         self.cancels.lock().unwrap().values().for_each(CancellationToken::cancel);
         self.engine.stop_all();
+    }
+
+    /// Re-attaches background waits for River Pilot threads that were still running when PullPatrol exited.
+    pub fn resume_river_works(self: &Arc<Self>) {
+        let pending: Vec<(String, String)> = self
+            .works
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|w| w.stage == Stage::Working && !w.rp_thread.is_empty() && !w.rp_request.is_empty())
+            .map(|w| (w.id.clone(), w.repo.clone()))
+            .collect();
+        for (id, repo) in pending {
+            let Ok(slug) = Slug::parse(&repo) else { continue };
+            let cancel = self.begin(&id);
+            let me = self.clone();
+            tokio::spawn(async move {
+                let seat = tokio::select! { s = me.agent_seats.clone().acquire_owned() => s.ok(), _ = cancel.cancelled() => None };
+                let done = async {
+                    ensure!(seat.is_some(), "Stopped.");
+                    me.drive(&slug, &id, String::new(), &cancel).await
+                };
+                me.close_work(&id, done.await, &cancel);
+            });
+        }
     }
 
     // ---- the queue
@@ -1035,7 +1076,14 @@ impl Patrol {
     pub async fn claim(self: &Arc<Self>, slug: &Slug, c: Claim) -> anyhow::Result<Vec<Work>> {
         ensure!(!c.numbers.is_empty(), "Choose an issue first.");
         ensure!(c.numbers.len() <= 20, "Claim at most 20 issues at once.");
-        let model = self.start(&self.choices().work_model)?;
+        let use_rp = self.choices().use_river_pilot;
+        let model = if use_rp {
+            let bin = crate::river::exe();
+            ensure!(bin.is_file(), "River Pilot CLI wasn't found at {}. Install River Pilot or set PULLPATROL_RIVER_PILOT.", bin.display());
+            "river-pilot".into()
+        } else {
+            self.start(&self.choices().work_model)?
+        };
         let repo = self.repo(slug).await?;
         let mut out = vec![];
         for n in &c.numbers {
@@ -1072,6 +1120,11 @@ impl Patrol {
     fn close_work(&self, id: &str, done: anyhow::Result<()>, cancel: &CancellationToken) {
         self.end(id);
         if let Err(e) = done {
+            if self.closing.load(Ordering::Relaxed)
+                && self.work(id).is_ok_and(|w| w.stage == Stage::Working && !w.rp_thread.is_empty() && !w.rp_request.is_empty())
+            {
+                return;
+            }
             let _ = self.change_work(id, |w| {
                 (w.stage, w.error) = if cancel.is_cancelled() { (Stage::Stopped, String::new()) } else { (Stage::Failed, e.to_string()) };
             });
@@ -1097,10 +1150,15 @@ impl Patrol {
                 notes.push(format!("The comment couldn't be posted: {e}"));
             }
         }
-        let live = self.engine.create(&dir, Some(match c.mode.as_str() { "ask" => Mode::Ask, _ => Mode::Auto }))?;
-        self.engine.change_meta(&live.id, |x| x.model = w.model.clone())?;
+        let session = if w.model == "river-pilot" {
+            String::new()
+        } else {
+            let live = self.engine.create(&dir, Some(match c.mode.as_str() { "ask" => Mode::Ask, _ => Mode::Auto }))?;
+            self.engine.change_meta(&live.id, |x| x.model = w.model.clone())?;
+            live.id
+        };
         let w = self.change_work(id, |w| {
-            (w.dir, w.branch, w.from, w.session, w.notes) = (dir.to_string_lossy().into(), branch, from.clone(), live.id.clone(), notes);
+            (w.dir, w.branch, w.from, w.session, w.notes) = (dir.to_string_lossy().into(), branch, from.clone(), session, notes);
         })?;
         let rules = rules::read(&m, &from, &[]).await?;
         Ok(work::task(&w, page, t.filter(|t| t.state == State::Done), &rules, &self.house(&w.repo).instructions, &c.note))
@@ -1113,8 +1171,16 @@ impl Patrol {
             let w = self.change_work(id, |w| {
                 w.stage = Stage::Working;
                 w.error.clear();
+                w.rp_waiting.clear();
             })?;
-            self.wait_for_agent(&w, std::mem::take(&mut message), cancel).await?;
+            let is_rp = w.model == "river-pilot" || !w.rp_thread.is_empty();
+            if is_rp {
+                if !self.wait_for_river(&w, std::mem::take(&mut message), cancel).await? {
+                    return Ok(());
+                }
+            } else {
+                self.wait_for_agent(&w, std::mem::take(&mut message), cancel).await?;
+            }
             // Read again: the title comes from the report that was just written.
             if let Err(e) = commit(&self.work(id)?).await {
                 // Usually a hook of the project that found something. The agent can repair that, once.
@@ -1139,6 +1205,13 @@ impl Patrol {
             if w.stage != Stage::Checking {
                 return Ok(());
             }
+            if (w.model == "river-pilot" || !w.rp_thread.is_empty()) && !self.engine.settings().ready() {
+                self.change_work(id, |w| {
+                    w.stage = Stage::Ready;
+                    w.notes.push("Self-review was skipped because no AI service is connected in PullPatrol.".into());
+                })?;
+                return Ok(());
+            }
             let r = self.review_work(&w, &m, range, cancel).await?;
             ensure!(!cancel.is_cancelled(), "Stopped.");
             let blocked = r.findings.iter().any(|f| f.status == "confirmed" && f.weight == Weight::Blocker);
@@ -1151,6 +1224,82 @@ impl Patrol {
                     self.change_work(id, |w| w.stage = Stage::Ready)?;
                     return Ok(());
                 }
+            }
+        }
+    }
+
+    async fn wait_for_river(self: &Arc<Self>, w: &Work, message: String, cancel: &CancellationToken) -> anyhow::Result<bool> {
+        let (thread_id, request_id) = if w.rp_thread.is_empty() {
+            let title = format!("{}#{} {}", w.repo, w.issue, ghost_core::util::clip(&w.title, 80));
+            let key = format!("{}-start", w.id);
+            let started = crate::river::start_thread(Path::new(&w.dir), &title, &key, &message).await?;
+            self.change_work(&w.id, |x| {
+                x.rp_thread.clone_from(&started.thread_id);
+                x.rp_request.clone_from(&started.request_id);
+                x.rp_waiting.clear();
+            })?;
+            (started.thread_id, started.request_id)
+        } else if !message.is_empty() {
+            let key = format!("{}-{}", w.id, ghost_core::util::id("rp"));
+            let req_id = crate::river::send_message(&w.rp_thread, &key, &message, false).await?;
+            self.change_work(&w.id, |x| {
+                x.rp_request.clone_from(&req_id);
+                x.rp_waiting.clear();
+            })?;
+            (w.rp_thread.clone(), req_id)
+        } else {
+            ensure!(!w.rp_request.is_empty(), "No active River Pilot request to wait on.");
+            (w.rp_thread.clone(), w.rp_request.clone())
+        };
+        if cancel.is_cancelled() {
+            if !self.closing.load(Ordering::Relaxed) {
+                let _ = self.change_work(&w.id, |x| x.rp_request.clear());
+                let _ = crate::river::stop_thread(&thread_id).await;
+            }
+            bail!("Stopped.");
+        }
+        let outcome = match crate::river::wait_request(&thread_id, &request_id, 3600, cancel).await {
+            Ok(Some(o)) => o,
+            Ok(None) => bail!("Stopped."),
+            Err(e) => {
+                let _ = self.change_work(&w.id, |x| {
+                    x.rp_request.clear();
+                    x.rp_waiting.clear();
+                });
+                return Err(e);
+            }
+        };
+        match outcome {
+            crate::river::Outcome::Done { thread_id, reply } => {
+                self.change_work(&w.id, |x| {
+                    x.rp_thread = thread_id;
+                    x.rp_request.clear();
+                    x.rp_waiting.clear();
+                    if !reply.trim().is_empty() {
+                        x.set_report(&reply);
+                    }
+                })?;
+                Ok(true)
+            }
+            crate::river::Outcome::NeedsYou { thread_id, request_id, message } => {
+                self.change_work(&w.id, |x| {
+                    x.rp_thread = thread_id;
+                    x.rp_request = request_id;
+                    x.rp_waiting.clone_from(&message);
+                    x.stage = Stage::Stopped;
+                    x.error = message;
+                })?;
+                Ok(false)
+            }
+            crate::river::Outcome::Timeout { thread_id, request_id } => {
+                self.change_work(&w.id, |x| {
+                    x.rp_thread = thread_id;
+                    x.rp_request = request_id;
+                    x.rp_waiting.clear();
+                    x.stage = Stage::Stopped;
+                    x.error = "Still running in River Pilot after 60 minutes. Click Go on to keep waiting.".into();
+                })?;
+                Ok(false)
             }
         }
     }
@@ -1235,17 +1384,38 @@ impl Patrol {
         if w.pr_number > 0 && w.stage != Stage::Working {
             return self.go_on(id, GoOn { note: note.into(), ..Default::default() });
         }
+        let is_rp = w.model == "river-pilot" || !w.rp_thread.is_empty();
         if w.stage == Stage::Working {
+            if is_rp {
+                ensure!(!w.rp_thread.is_empty(), "River Pilot thread hasn't started yet.");
+                let (me, id, tid, text) = (self.clone(), id.to_string(), w.rp_thread.clone(), note.to_string());
+                let key = format!("{id}-{}", ghost_core::util::id("steer"));
+                tokio::spawn(async move {
+                    if let Err(e) = crate::river::send_message(&tid, &key, &text, true).await {
+                        let _ = me.change_work(&id, |x| x.notes.push(format!("Couldn't send note to River Pilot: {e}")));
+                    }
+                });
+                return Ok(());
+            }
             // It reads the note before its next step.
             return self.engine.send(&w.session, note.into(), vec![]);
         }
         ensure!(!w.busy(), "This work is still being checked. Wait until that is done.");
-        ensure!(!w.session.is_empty() && PathBuf::from(&w.dir).is_dir(), "This work never got its copy of the repository. Throw it away and claim the issue again.");
-        self.start(&w.model)?;
+        ensure!((!w.session.is_empty() || !w.rp_thread.is_empty()) && PathBuf::from(&w.dir).is_dir(), "This work never got its copy of the repository or River Pilot thread. Throw it away and claim the issue again.");
+        if !is_rp {
+            self.start(&w.model)?;
+        }
         let cancel = self.begin(id);
-        let message = if note.trim().is_empty() { "Go on where you stopped. Look at the state of the files first. At the end, write your whole report again.".into() } else { format!("The maintainer looked at your work and says:\n\n{}\n\nChange what is needed, run the checks again, and write your whole report again for the change as it is then.", note.trim()) };
+        let resume_rp = is_rp && note.trim().is_empty() && !w.rp_thread.is_empty() && !w.rp_request.is_empty();
+        let message = if resume_rp {
+            String::new()
+        } else if note.trim().is_empty() {
+            "Go on where you stopped. Look at the state of the files first. At the end, write your whole report again.".into()
+        } else {
+            format!("The maintainer looked at your work and says:\n\n{}\n\nChange what is needed, run the checks again, and write your whole report again for the change as it is then.", note.trim())
+        };
         let (me, id, slug) = (self.clone(), id.to_string(), Slug::parse(&w.repo)?);
-        self.change_work(&id, |w| (w.stage, w.error) = (Stage::Queued, String::new()))?;
+        self.change_work(&id, |w| { (w.stage, w.error) = (Stage::Queued, String::new()); w.rp_waiting.clear(); })?;
         tokio::spawn(async move {
             let seat = tokio::select! { s = me.agent_seats.clone().acquire_owned() => s.ok(), _ = cancel.cancelled() => None };
             let done = async {
@@ -1264,10 +1434,12 @@ impl Patrol {
         ensure!(!w.is_over(), "The pull request is {} already.", w.over);
         ensure!(!w.busy(), "The agent is still at work.");
         ensure!(!g.note.trim().is_empty() || !g.comments.is_empty() || g.checks || g.conflicts || w.stage != Stage::Opened, "Choose what the agent should do.");
-        self.start(&w.model)?;
+        if w.model != "river-pilot" && w.rp_thread.is_empty() {
+            self.start(&w.model)?;
+        }
         let cancel = self.begin(id);
         let (me, id, slug) = (self.clone(), id.to_string(), Slug::parse(&w.repo)?);
-        self.change_work(&id, |w| (w.stage, w.rounds, w.error) = (Stage::Queued, 0, String::new()))?;
+        self.change_work(&id, |w| { (w.stage, w.rounds, w.error) = (Stage::Queued, 0, String::new()); w.rp_request.clear(); w.rp_waiting.clear(); })?;
         tokio::spawn(async move {
             let seat = tokio::select! { s = me.agent_seats.clone().acquire_owned() => s.ok(), _ = cancel.cancelled() => None };
             let done = async {
@@ -1379,7 +1551,7 @@ impl Patrol {
         let w = self.work(id)?;
         self.stop(id);
         for _ in 0..100 {
-            if !self.cancels.lock().unwrap().contains_key(id) && !self.engine.open(&w.session).is_ok_and(|l| l.is_running()) {
+            if !self.cancels.lock().unwrap().contains_key(id) && (w.session.is_empty() || !self.engine.open(&w.session).is_ok_and(|l| l.is_running())) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1418,6 +1590,7 @@ impl Patrol {
     pub async fn keep_watch(self: Arc<Self>) {
         self.settled.store(true, Ordering::Relaxed);
         self.pump();
+        self.resume_river_works();
         let (mut cleaned, mut quick) = (None::<Instant>, 0);
         loop {
             let news = self.look().await;
@@ -1741,7 +1914,7 @@ impl Patrol {
     pub fn inbox(&self) -> Vec<Need> {
         let (now, reviews, works, book) = (self.now.lock().unwrap().clone(), self.all_reviews(), self.works(), self.book());
         let me = book.repos.first().map(|r| r.viewer.clone()).unwrap_or_default();
-        let asks: Vec<String> = works.iter().filter(|w| w.busy() && self.engine.snapshot(&w.session).is_ok_and(|s| s["asks"].as_array().is_some_and(|a| !a.is_empty()))).map(|w| w.id.clone()).collect();
+        let asks: Vec<String> = works.iter().filter(|w| !w.rp_waiting.is_empty() || (w.busy() && !w.session.is_empty() && self.engine.snapshot(&w.session).is_ok_and(|s| s["asks"].as_array().is_some_and(|a| !a.is_empty())))).map(|w| w.id.clone()).collect();
         let notes: Vec<Note> = self.teams().into_iter().flat_map(|t| t.notes).collect();
         watch::needs(&now, &reviews, &works, &me, &asks, &notes, &book.aside)
     }

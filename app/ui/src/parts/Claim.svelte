@@ -35,12 +35,14 @@
   <h3>On GitHub, right away</h3>
   <button class="check" role="switch" aria-checked={assign} onclick={() => (assign = !assign)}><i class="sw" class:on={assign}></i><span>Assign {items.length === 1 ? 'the issue' : 'the issues'} to me<small>Others see that someone is on it</small></span></button>
   <button class="check" role="switch" aria-checked={tell} onclick={() => (tell = !tell)}><i class="sw" class:on={tell}></i><span>Post the comment “I'm working on this.”</span></button>
+  {#if !c.use_river_pilot}
   <h3>Commands</h3>
   <div class="modes" role="radiogroup" aria-label="Commands">
     <button role="radio" aria-checked={mode === 'auto'} class:on={mode === 'auto'} onclick={() => (mode = 'auto')}><b>Ask before risky ones</b><small>Tests and builds run by themselves</small></button>
     <button role="radio" aria-checked={mode === 'ask'} class:on={mode === 'ask'} onclick={() => (mode = 'ask')}><b>Ask before every one</b><small>For projects you don't trust yet</small></button>
   </div>
-  <p class="faint foot">The agent runs code from this repository on your computer, with your rights. {fork ? "You can't push here, so a pull request would come from your own fork." : ''} It uses {model(app.settings!.choices.work_model || app.settings!.model)}.</p>
+  {/if}
+  <p class="faint foot">The agent runs code from this repository on your computer, with your rights. {fork ? "You can't push here, so a pull request would come from your own fork." : ''} {c.use_river_pilot ? 'It runs in its own River Pilot thread.' : `It uses ${model(app.settings!.choices.work_model || app.settings!.model)}.`}</p>
   {#if error}<p class="bad select" role="alert">{error}</p>{/if}
   <div class="acts"><button class="btn main" disabled={busy} onclick={go}>{busy ? 'Starting' : items.length === 1 ? 'Start' : `Start ${many(items.length, 'agent')}`}</button><button class="btn" onclick={close}>Cancel</button></div>
 </Sheet>

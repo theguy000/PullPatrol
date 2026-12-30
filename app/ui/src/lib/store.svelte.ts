@@ -476,7 +476,7 @@ class App {
     await this.do('triage', { repo: this.name, numbers });
     this.marked = [];
   }
-  claim(numbers: number[]) { this.claims = numbers; this.sheet = this.settings?.ready ? 'claim' : 'settings'; }
+  claim(numbers: number[]) { this.claims = numbers; this.sheet = this.settings?.ready || this.settings?.choices.use_river_pilot ? 'claim' : 'settings'; }
   look(shots: Shot[], at = 0) { if (shots.length) this.gallery = { shots, at: Math.max(0, at) }; }
   link(url: string) { if (url) this.do('open_link', { url }); }
 }

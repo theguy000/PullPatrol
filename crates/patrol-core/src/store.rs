@@ -49,6 +49,8 @@ pub struct Choices {
     pub drop_branch: bool,
     /// A review waits while the project's own checks run, and doesn't start if they fail.
     pub wait_checks: bool,
+    /// Run claimed issues in River Pilot threads instead of the built-in agent.
+    pub use_river_pilot: bool,
 }
 
 /// What the user has set for one repository.
@@ -65,7 +67,7 @@ pub struct Own {
 
 impl Default for Choices {
     fn default() -> Self {
-        Self { review_model: String::new(), work_model: String::new(), reviews: 2, agents: 2, self_review: true, send_back: true, assign: true, tell_issue: false, signature: false, pictures: true, language: String::new(), limit: 0.0, watch: 5, notify: true, updates: true, update_minutes: 5, space: 5, drop_branch: true, wait_checks: true }
+        Self { review_model: String::new(), work_model: String::new(), reviews: 2, agents: 2, self_review: true, send_back: true, assign: true, tell_issue: false, signature: false, pictures: true, language: String::new(), limit: 0.0, watch: 5, notify: true, updates: true, update_minutes: 5, space: 5, drop_branch: true, wait_checks: true, use_river_pilot: false }
     }
 }
 
@@ -165,7 +167,7 @@ pub fn save_triage(t: &Triage) -> anyhow::Result<()> {
 
 pub fn works() -> BTreeMap<String, Work> {
     all::<Work>("works").into_iter().map(|mut w| {
-        if w.busy() {
+        if w.busy() && !(w.stage == Stage::Working && !w.rp_thread.is_empty() && !w.rp_request.is_empty()) {
             (w.stage, w.error) = (Stage::Stopped, "PullPatrol was closed while the agent worked. Its files are still there.".into());
         }
         w.follow_branch();
@@ -220,7 +222,7 @@ mod tests {
 
     #[test]
     fn an_ai_is_mentioned_only_when_chosen() {
-        assert!(!Choices::default().signature);
+        assert!(!Choices::default().signature && !Choices::default().use_river_pilot);
         let old: Book = serde_json::from_str(r#"{"open":"a/b","choices":{"signature":true}}"#).unwrap();
         let mut b = old.renewed();
         assert!(!b.choices.signature && b.open == "a/b");

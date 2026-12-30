@@ -153,8 +153,8 @@ fn issue(i: &Issue, can_push: bool, me: &str) -> Option<(&'static str, String)> 
 pub fn needs(now: &[Now], reviews: &[Review], works: &[Work], me: &str, asks: &[String], notes: &[Note], aside: &BTreeMap<String, String>) -> Vec<Need> {
     let mut out = vec![];
     for w in works {
-        let why = if asks.contains(&w.id) {
-            ("question", "The agent has a question", false)
+        let why = if asks.contains(&w.id) || !w.rp_waiting.is_empty() {
+            ("question", if w.rp_waiting.is_empty() { "The agent has a question" } else { w.rp_waiting.as_str() }, false)
         } else {
             match w.stage {
                 Stage::Ready if w.pr_number > 0 => ("ready", "Has new commits for its pull request", false),
@@ -271,6 +271,15 @@ mod tests {
         assert_eq!(pull(&p, true, None).unwrap().1, "replied");
         p.last_by = "joan".into();
         assert!(pull(&p, true, None).is_none());
+    }
+
+    #[test]
+    fn river_pilot_waiting_appears_in_inbox() {
+        let w = Work { id: "wrp".into(), repo: "a/b".into(), issue: 5, title: "Clock".into(), stage: Stage::Stopped, rp_thread: "thr_1".into(), rp_waiting: "River Pilot needs your answer in thread thr_1: Choose A?".into(), ..Default::default() };
+        let list = needs(&[], &[], &[w], "me", &[], &[], &Default::default());
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].group.as_str(), list[0].state.as_str()), ("agents", "question"));
+        assert!(list[0].why.contains("Choose A?"));
     }
 
     #[test]
